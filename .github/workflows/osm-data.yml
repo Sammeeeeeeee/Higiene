@@ -3,7 +3,8 @@ name: OSM data
 # Builds osm-fhrs.tsv.gz, the OpenStreetMap details (opening hours, website, phone, cuisine...) the app
 # shows for food businesses, matched by the OSM fhrs:id tag (the FSA FHRSID), and publishes it as an asset
 # of the "osm-data" release. The Overpass API usage policy does not allow app backends or per-user lookups,
-# so instead this job reads the weekly Geofabrik united-kingdom extract with tools/osm_extract.py and the
+# so instead this job reads the Geofabrik united-kingdom extract (or OSM France's, if Geofabrik fails) with
+# tools/osm_extract.py and the
 # app downloads the asset (about once a week).
 on:
   schedule:
@@ -44,11 +45,23 @@ jobs:
         run: .venv/bin/python -I -m unittest discover -s tools -p 'test_*.py' -v
 
       - name: Download UK extract
+        id: download
+        # Geofabrik sometimes refuses GitHub runners outright, so fall back to OpenStreetMap France's daily UK extract.
         # --retry alone skips "couldn't connect" errors; --retry-all-errors retries those too (about 3 minutes).
         run: |
-          curl -fsSL --retry 6 --retry-delay 30 --retry-all-errors -o united-kingdom-latest.osm.pbf https://download.geofabrik.de/europe/united-kingdom-latest.osm.pbf
-          curl -fsSL --retry 6 --retry-delay 30 --retry-all-errors -o united-kingdom-latest.osm.pbf.md5 https://download.geofabrik.de/europe/united-kingdom-latest.osm.pbf.md5
-          md5sum -c united-kingdom-latest.osm.pbf.md5
+          fetch() {  # fetch <pbf url> <md5 url>: download and check against the published MD5
+            rm -f united-kingdom-latest.osm.pbf extract.md5
+            curl -fsSL --retry 6 --retry-delay 30 --retry-all-errors -o extract.md5 "$2" &&
+            curl -fsSL --retry 6 --retry-delay 30 --retry-all-errors -o united-kingdom-latest.osm.pbf "$1" &&
+            echo "$(cut -d ' ' -f 1 extract.md5)  united-kingdom-latest.osm.pbf" | md5sum -c
+          }
+          if fetch https://download.geofabrik.de/europe/united-kingdom-latest.osm.pbf https://download.geofabrik.de/europe/united-kingdom-latest.osm.pbf.md5; then
+            echo "source=Geofabrik united-kingdom" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Geofabrik download failed; using OpenStreetMap France"
+            fetch https://download.openstreetmap.fr/extracts/europe/united_kingdom.osm.pbf https://download.openstreetmap.fr/extracts/europe/united_kingdom.osm.pbf.md5
+            echo "source=OpenStreetMap France united_kingdom" >> "$GITHUB_OUTPUT"
+          fi
           ls -l united-kingdom-latest.osm.pbf
 
       - name: Extract
@@ -75,6 +88,7 @@ jobs:
           ROWS: ${{ steps.extract.outputs.rows }}
           TIMESTAMP: ${{ steps.extract.outputs.timestamp }}
           COLUMNS: ${{ steps.extract.outputs.columns }}
+          SOURCE: ${{ steps.download.outputs.source }}
         run: |
           {
             echo "\`osm-fhrs.tsv.gz\`: OpenStreetMap details (opening hours, website, phone, cuisine and more) for UK food businesses, keyed by FSA FHRSID (the OSM \`fhrs:id\` tag). Rebuilt every Monday; the Higiene app downloads it."
@@ -85,7 +99,7 @@ jobs:
             echo "- Format: gzip-compressed UTF-8 TSV. Line 1 is \`# higiene-osm 1 <data timestamp>\`, line 2 the column names, then one row per FHRSID in ascending order. Empty means not tagged."
             echo "- Columns (tab-separated): $COLUMNS"
             echo
-            echo "Contains information from OpenStreetMap (© OpenStreetMap contributors), available under the Open Database Licence (ODbL) 1.0: https://opendatacommons.org/licenses/odbl/1-0/ — see https://www.openstreetmap.org/copyright. Built by .github/workflows/osm-data.yml from the Geofabrik united-kingdom extract."
+            echo "Contains information from OpenStreetMap (© OpenStreetMap contributors), available under the Open Database Licence (ODbL) 1.0: https://opendatacommons.org/licenses/odbl/1-0/ — see https://www.openstreetmap.org/copyright. Built by .github/workflows/osm-data.yml from the $SOURCE extract."
           } > notes.md
           cat notes.md
 
